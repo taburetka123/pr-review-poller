@@ -34,6 +34,24 @@ MCP_CONFIG_SCRIPT="${PR_REVIEW_MCP_CONFIG_SCRIPT:-$HOME/.claude/scripts/pr-revie
 OWNED_CSV_OVERRIDE="${PR_REVIEW_OWNED_CSV:-}"
 PODS_CSV_OVERRIDE="${PR_REVIEW_PODS_CSV:-}"
 
+GH_ERR=""
+gh_into() {
+  local _gh_var="$1" _gh_tmp _gh_out _gh_rc=0
+  shift
+  GH_ERR=""
+  _gh_tmp=$(mktemp) || { GH_ERR="mktemp failed"; return 1; }
+  _gh_out=$(gh "$@" 2>"$_gh_tmp") || _gh_rc=$?
+  if [[ "$_gh_rc" -ne 0 ]]; then
+    GH_ERR=$(cat "$_gh_tmp") || GH_ERR=""
+    if [[ -n "$_gh_out" ]]; then
+      GH_ERR="$_gh_out${GH_ERR:+$'\n'$GH_ERR}"
+    fi
+  fi
+  rm -f "$_gh_tmp"
+  printf -v "$_gh_var" '%s' "$_gh_out"
+  return "$_gh_rc"
+}
+
 load_config() {
   unset CODEX_POST
   if [[ -f "$CONFIG_FILE" ]]; then
@@ -558,8 +576,8 @@ cmd_prune() {
     exit 1
   fi
   WORK_GH_USER="${PR_REVIEW_POLLER_GH_USER:-aleksandr-beliakov-rs}"
-  if ! GH_TOKEN=$(gh auth token --user "$WORK_GH_USER" -h github.com 2>&1); then
-    echo "could not get gh token for $WORK_GH_USER: $GH_TOKEN" >&2
+  if ! gh_into GH_TOKEN auth token --user "$WORK_GH_USER" -h github.com; then
+    echo "could not get gh token for $WORK_GH_USER: $GH_ERR" >&2
     exit 1
   fi
   export GH_TOKEN
@@ -1033,14 +1051,14 @@ filter_prs() {
   # is found only by the second search; from it the poller takes only PRs it
   # admitted before and recorded in $REVIEWED_FILE.
   local raw raw_requested raw_reviewed search_limit=50
-  if ! raw_requested=$(gh search prs --review-requested=@me --state=open --draft=false --limit="$search_limit" \
-      --json number,title,repository,author 2>&1); then
-    echo "gh search failed: $raw_requested" >&2
+  if ! gh_into raw_requested search prs --review-requested=@me --state=open --draft=false --limit="$search_limit" \
+      --json number,title,repository,author; then
+    echo "gh search failed: $GH_ERR" >&2
     return 1
   fi
-  if ! raw_reviewed=$(gh search prs --reviewed-by=@me --state=open --draft=false --limit="$search_limit" \
-      --json number,title,repository,author 2>&1); then
-    echo "gh search failed: $raw_reviewed" >&2
+  if ! gh_into raw_reviewed search prs --reviewed-by=@me --state=open --draft=false --limit="$search_limit" \
+      --json number,title,repository,author; then
+    echo "gh search failed: $GH_ERR" >&2
     return 1
   fi
   [[ -z "$raw_requested" ]] && raw_requested='[]'
@@ -1142,8 +1160,8 @@ filter_prs() {
     fi
 
     local info
-    if ! info=$(gh pr view "$number" -R "$owner/$repo" --json state,reviews,headRefOid,headRefName,reviewRequests 2>&1); then
-      echo "  skip #$number ($owner/$repo): gh pr view failed ($info)"
+    if ! gh_into info pr view "$number" -R "$owner/$repo" --json state,reviews,headRefOid,headRefName,reviewRequests; then
+      echo "  skip #$number ($owner/$repo): gh pr view failed ($GH_ERR)"
       continue
     fi
 
@@ -1165,8 +1183,8 @@ filter_prs() {
       echo "  skip #$number ($owner/$repo): could not parse HEAD commit"
       continue
     fi
-    if ! committed_at=$(gh api "repos/$owner/$repo/commits/$head_oid" --jq '.commit.committer.date' 2>&1); then
-      echo "  skip #$number ($owner/$repo): head commit lookup failed ($committed_at)"
+    if ! gh_into committed_at api "repos/$owner/$repo/commits/$head_oid" --jq '.commit.committer.date'; then
+      echo "  skip #$number ($owner/$repo): head commit lookup failed ($GH_ERR)"
       continue
     fi
 
@@ -1349,10 +1367,10 @@ owned_team_requests() {
   slugs=$(printf '%s' "$info" | jq -r '(.reviewRequests // [])[] | select(.__typename == "Team") | .slug | sub("^[^/]*/"; "")' 2>/dev/null) || return 1
   while IFS= read -r slug; do
     [[ -z "$slug" ]] && continue
-    if resp=$(gh api "orgs/$org/teams/$slug/memberships/$me" 2>&1); then
+    if gh_into resp api "orgs/$org/teams/$slug/memberships/$me"; then
       state=$(printf '%s' "$resp" | jq -r '.state // empty' 2>/dev/null) || return 1
       [[ "$state" == "active" ]] && out="${out:+$out,}$slug"
-    elif [[ "$resp" != *"HTTP 404"* ]]; then
+    elif [[ "$GH_ERR" != *"HTTP 404"* ]]; then
       return 1
     fi
   done <<<"$slugs"
@@ -1521,8 +1539,8 @@ restore_team_requests() {
     r="${_rest%%#*}"; n="${_rest#*#}"
     since=$(jq -r --arg k "$key" '.[$k].since // empty' "$file" 2>/dev/null) || since=""
     teams=$(jq -r --arg k "$key" '(.[$k].teams // [])[]' "$file" 2>/dev/null) || teams=""
-    if ! info=$(gh pr view "$n" -R "$o/$r" --json state,author,reviewRequests,reviews 2>&1); then
-      echo "[$(date -Iseconds)] WARN: could not read review requests of $key ($info); retrying next tick"
+    if ! gh_into info pr view "$n" -R "$o/$r" --json state,author,reviewRequests,reviews; then
+      echo "[$(date -Iseconds)] WARN: could not read review requests of $key ($GH_ERR); retrying next tick"
       continue
     fi
     state=$(printf '%s' "$info" | jq -r '.state // empty' 2>/dev/null) || state=""
@@ -1538,7 +1556,7 @@ restore_team_requests() {
     timeline=""
     while IFS= read -r team; do
       [[ -z "$team" ]] && continue
-      if ! members=$(gh api "orgs/$o/teams/$team/members?per_page=100" --paginate 2>&1) \
+      if ! gh_into members api "orgs/$o/teams/$team/members?per_page=100" --paginate \
          || ! members=$(printf '%s' "$members" | jq -s -c '[add // [] | .[] | .login]' 2>/dev/null); then
         echo "[$(date -Iseconds)] WARN: could not read the members of team $team on $key; retrying next tick"
         kept="$kept$team"$'\n'
@@ -1566,8 +1584,8 @@ restore_team_requests() {
       fi
       [[ "$verdict" != "due" ]] && continue
       if [[ -z "$timeline" ]]; then
-        if ! timeline=$(gh api "repos/$o/$r/issues/$n/timeline?per_page=100" --paginate 2>&1); then
-          echo "[$(date -Iseconds)] WARN: could not read the timeline of $key ($timeline); retrying next tick"
+        if ! gh_into timeline api "repos/$o/$r/issues/$n/timeline?per_page=100" --paginate; then
+          echo "[$(date -Iseconds)] WARN: could not read the timeline of $key ($GH_ERR); retrying next tick"
           timeline=""
           kept="$kept$team"$'\n'
           continue
@@ -1593,14 +1611,14 @@ restore_team_requests() {
         kept="$kept$team"$'\n'
         continue
       fi
-      if out=$(gh api "repos/$o/$r/pulls/$n/requested_reviewers" -X POST -f "team_reviewers[]=$team" 2>&1); then
+      if gh_into out api "repos/$o/$r/pulls/$n/requested_reviewers" -X POST -f "team_reviewers[]=$team"; then
         if printf '%s' "$out" | jq -e --arg t "$team" '[(.requested_teams // [])[] | .slug] | any(. == $t)' >/dev/null 2>&1; then
           echo "[$(date -Iseconds)] re-requested review from team $team on $key"
           continue
         fi
-        out="response does not list the team"
+        GH_ERR="response does not list the team"
       fi
-      echo "[$(date -Iseconds)] ERROR: re-request of team $team on $key failed ($out); retrying next tick"
+      echo "[$(date -Iseconds)] ERROR: re-request of team $team on $key failed ($GH_ERR); retrying next tick"
       kept="$kept$team"$'\n'
     done <<<"$teams"
     changes="$changes$key"$'\t'"$(printf '%s' "$kept" | paste -s -d, -)"$'\n'
@@ -1747,8 +1765,8 @@ OSA
       exit 0
     fi
   else
-    if ! GH_TOKEN=$(gh auth token --user "$WORK_GH_USER" -h github.com 2>&1); then
-      echo "[$(date -Iseconds)] could not get gh token for $WORK_GH_USER: $GH_TOKEN"
+    if ! gh_into GH_TOKEN auth token --user "$WORK_GH_USER" -h github.com; then
+      echo "[$(date -Iseconds)] could not get gh token for $WORK_GH_USER: $GH_ERR"
       exit 0
     fi
     export GH_TOKEN
@@ -2230,13 +2248,13 @@ cmd_request() {
     exit 1
   fi
   me="${PR_REVIEW_POLLER_GH_USER:-aleksandr-beliakov-rs}"
-  if ! GH_TOKEN=$(gh auth token --user "$me" -h github.com 2>&1); then
-    echo "could not get gh token for $me: $GH_TOKEN" >&2
+  if ! gh_into GH_TOKEN auth token --user "$me" -h github.com; then
+    echo "could not get gh token for $me: $GH_ERR" >&2
     exit 1
   fi
   export GH_TOKEN
-  if ! info=$(gh pr view "$n" -R "$owner/$repo" --json state,reviews,headRefOid,isCrossRepository 2>&1); then
-    echo "gh pr view failed: $info" >&2
+  if ! gh_into info pr view "$n" -R "$owner/$repo" --json state,reviews,headRefOid,isCrossRepository; then
+    echo "gh pr view failed: $GH_ERR" >&2
     exit 1
   fi
   state=$(printf '%s' "$info" | jq -r '.state // empty' 2>/dev/null) || state=""
@@ -2296,8 +2314,8 @@ cmd_codex_review() {
     exit 1
   fi
   me="${PR_REVIEW_POLLER_GH_USER:-aleksandr-beliakov-rs}"
-  if ! GH_TOKEN=$(gh auth token --user "$me" -h github.com 2>&1); then
-    echo "could not get gh token for $me: $GH_TOKEN" >&2
+  if ! gh_into GH_TOKEN auth token --user "$me" -h github.com; then
+    echo "could not get gh token for $me: $GH_ERR" >&2
     exit 1
   fi
   export GH_TOKEN
