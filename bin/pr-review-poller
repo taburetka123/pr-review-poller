@@ -40,7 +40,10 @@ load_config() {
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
   fi
-  [[ "${CODEX_POST:-}" == "1" ]] || CODEX_POST=0
+  CODEX_POST=0
+  if [[ -f "$CONFIG_FILE" ]] && grep -qx 'CODEX_POST=1' "$CONFIG_FILE"; then
+    CODEX_POST=1
+  fi
   MIN_COMMIT_AGE="${MIN_COMMIT_AGE:-40m}"
   REVIEW_FREQUENCY="${REVIEW_FREQUENCY:-2h}"
   INFLIGHT_TTL="${INFLIGHT_TTL:-1h}"
@@ -1611,7 +1614,12 @@ cmd_run() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --head) MODE="head"; shift ;;
-      --runtime) RUNTIME_FLAG="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+      --runtime)
+        if [[ -z "${2:-}" ]]; then
+          echo "--runtime needs a value: claude or codex" >&2
+          exit 2
+        fi
+        RUNTIME_FLAG="$2"; shift 2 ;;
       --min-commit-age) MIN_COMMIT_AGE="$2"; shift 2 ;;
       --frequency) REVIEW_FREQUENCY="$2"; shift 2 ;;
       --post) POST=1; shift ;;

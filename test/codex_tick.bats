@@ -300,3 +300,24 @@ assert_no_model_started() {
   STUB_RUNTIME_RC=1 run "$SCRIPT_UNDER_TEST" status
   [[ "$output" == *"runtime:"*"unknown"* ]]
 }
+
+@test "codex tick: only the bare line CODEX_POST=1 turns posting on" {
+  local line
+  for line in 'CODEX_POST="1"' 'CODEX_POST=$FOO' ': ${CODEX_POST:=1}' 'export CODEX_POST=1' ' CODEX_POST=1' '# CODEX_POST=1'; do
+    printf 'REVIEW_FREQUENCY="2h"\n%s\n' "$line" > "$PR_REVIEW_POLLER_CONFIG"
+    rm -f "$CODEX_REVIEWED"
+    FOO=1 CODEX_POST=1 tick
+    [ "$status" -eq 0 ] || { echo "line: $line"; return 1; }
+    [ ! -e "$BATS_TEST_TMPDIR/codex-triage-ran" ] || { echo "posted on: $line"; return 1; }
+    [[ "$output" == *"poll done (codex, nothing posted)"* ]] || { echo "not quiet: $line"; return 1; }
+  done
+}
+
+@test "tick: --runtime with an empty or missing value is refused" {
+  STUB_HEADLESS=claude run "$SCRIPT_UNDER_TEST" run --force --min-commit-age 0 --runtime ''
+  [ "$status" -eq 2 ]
+  STUB_HEADLESS=claude run "$SCRIPT_UNDER_TEST" run --force --min-commit-age 0 --runtime
+  [ "$status" -eq 2 ]
+  [ ! -e "$RUN_ALL_INPUT" ]
+  [ ! -e "$BATS_TEST_TMPDIR/claude-argv" ]
+}
