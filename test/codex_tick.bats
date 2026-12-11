@@ -304,7 +304,8 @@ assert_no_model_started() {
 
 @test "codex tick: only the bare line CODEX_POST=1 turns posting on" {
   local line
-  for line in 'CODEX_POST="1"' 'CODEX_POST=$FOO' ': ${CODEX_POST:=1}' 'export CODEX_POST=1' ' CODEX_POST=1' '# CODEX_POST=1'; do
+  for line in 'CODEX_POST="1"' 'CODEX_POST=$FOO' ': ${CODEX_POST:=1}' 'export CODEX_POST=1' ' CODEX_POST=1' '# CODEX_POST=1' \
+      $'CODEX_POST=1\nCODEX_POST=0' $'CODEX_POST=1\nunset CODEX_POST' $'if false; then\nCODEX_POST=1\nfi'; do
     printf 'REVIEW_FREQUENCY="2h"\n%s\n' "$line" > "$PR_REVIEW_POLLER_CONFIG"
     rm -f "$CODEX_REVIEWED"
     FOO=1 CODEX_POST=1 tick

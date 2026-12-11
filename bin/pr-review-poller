@@ -40,9 +40,10 @@ load_config() {
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
   fi
-  CODEX_POST=0
-  if [[ -f "$CONFIG_FILE" ]] && grep -qx 'CODEX_POST=1' "$CONFIG_FILE"; then
+  if [[ "${CODEX_POST:-}" == "1" && -f "$CONFIG_FILE" ]] && grep -qx 'CODEX_POST=1' "$CONFIG_FILE"; then
     CODEX_POST=1
+  else
+    CODEX_POST=0
   fi
   MIN_COMMIT_AGE="${MIN_COMMIT_AGE:-40m}"
   REVIEW_FREQUENCY="${REVIEW_FREQUENCY:-2h}"
