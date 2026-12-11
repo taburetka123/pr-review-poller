@@ -152,6 +152,8 @@ codex_append_review() {
   [[ -f "$PR_REVIEW_RESULT_DIR/$number.ctx/prefetch-ok" ]] || return 1
   status="$(grep -m1 '^Status:' "$result")" || return 1
   [[ "$status" == "Status: completed" ]] || return 1
+  [[ "$(grep -c '^Status:' "$result")" == "1" && "$(grep -c '^# PR #' "$result")" == "1" ]] || return 1
+  grep -qxF "# PR #$number — $owner/$repo" "$result" || return 1
   commit="$(sed -n '1s/^Reviewed-Commit: //p' "$result")"
   CODEX_REVIEW_LOG="$({
     printf 'Runtime: codex\nCommit: %s\nAction: %s\n\n' "${commit:-unknown}" "$action"
@@ -165,6 +167,9 @@ codex_report_unsaved() {
   local result="$PR_REVIEW_RESULT_DIR/$number.md" err="$PR_REVIEW_RESULT_DIR/$number.err" status="no result file"
   if [[ -f "$result" ]]; then
     status="$(grep -m1 '^Status:' "$result" 2>/dev/null || echo "no Status line")"
+  fi
+  if [[ -f "$result" ]] && ! grep -qxF "# PR #$number — $owner/$repo" "$result"; then
+    status="$status; the result does not carry the heading '# PR #$number — $owner/$repo'"
   fi
   if [[ ! -f "$PR_REVIEW_RESULT_DIR/$number.ctx/prefetch-ok" ]]; then
     status="$status; no Codex context marker: $RUN_SCRIPT did not run its Codex branch"
@@ -191,7 +196,7 @@ codex_save_reviews() {
     if [[ "$VERIFY" != "1" && "$CODEX_REVIEW_COMMIT" == "$head" ]]; then
       key="$owner/$repo#$number"
       mkdir -p "$(dirname "$CODEX_REVIEWED_FILE")"
-      [[ -f "$CODEX_REVIEWED_FILE" ]] || echo '{}' > "$CODEX_REVIEWED_FILE"
+      [[ -s "$CODEX_REVIEWED_FILE" ]] || echo '{}' > "$CODEX_REVIEWED_FILE"
       tmp="$(mktemp)"
       if ! { jq --arg key "$key" --arg head "$head" '.[$key] = $head' "$CODEX_REVIEWED_FILE" > "$tmp" 2>/dev/null && mv "$tmp" "$CODEX_REVIEWED_FILE"; }; then
         rm -f "$tmp"

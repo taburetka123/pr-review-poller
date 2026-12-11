@@ -25,7 +25,7 @@ printf '%s\n' "${PR_REVIEW_RUNTIME:-unset}" > "${BATS_TEST_TMPDIR:?}/run-all-run
 mkdir -p "${PR_REVIEW_RESULT_DIR:?}"
 tee -a "${RUN_ALL_INPUT:?}" | while IFS=$'\t' read -r repo pr branch slug head since; do
   [ -z "$pr" ] && continue
-  printf 'Reviewed-Commit: %s\n# PR #%s\n\n%s\nREVIEW-BODY-MARK\n' "${STUB_REVIEWED_COMMIT:-${head#head=}}" "$pr" "${STUB_RESULT_STATUS:-Status: completed}" > "$PR_REVIEW_RESULT_DIR/$pr.md"
+  printf 'Reviewed-Commit: %s\n# PR #%s — %s\n\n%s\nREVIEW-BODY-MARK\n' "${STUB_REVIEWED_COMMIT:-${head#head=}}" "$pr" "$slug" "${STUB_RESULT_STATUS:-Status: completed}" > "$PR_REVIEW_RESULT_DIR/$pr.md"
   mkdir -p "$PR_REVIEW_RESULT_DIR/$pr.ctx"
   [ -n "${STUB_NO_MARKER:-}" ] || : > "$PR_REVIEW_RESULT_DIR/$pr.ctx/prefetch-ok"
   echo "${STUB_ERR_TEXT:-quiet}" > "$PR_REVIEW_RESULT_DIR/$pr.err"
@@ -331,4 +331,30 @@ assert_no_model_started() {
   [[ "$output" == *"no Codex context marker"* ]]
   [ "$(codex_entries)" = 0 ]
   [ ! -e "$CODEX_REVIEWED" ]
+}
+
+@test "codex tick: a result that names another PR or repo is not saved" {
+  cat > "$PR_REVIEW_RUN_ALL" <<'RA'
+#!/bin/bash
+mkdir -p "${PR_REVIEW_RESULT_DIR:?}/265.ctx"
+cat > /dev/null
+: > "$PR_REVIEW_RESULT_DIR/265.ctx/prefetch-ok"
+printf 'Reviewed-Commit: dc2354f0f3270e27d8b06cdd3801c1e7f6b69e28\n%s\n\nStatus: completed\n' "$STUB_HEADING" > "$PR_REVIEW_RESULT_DIR/265.md"
+RA
+  local heading
+  for heading in '# PR #265 — roofstock/other-repo' '# PR #7 — roofstock/otto-leases-service' $'# PR #265 — roofstock/otto-leases-service\n\nStatus: completed\n# PR #265 — roofstock/other-repo'; do
+    STUB_HEADING="$heading" tick
+    [ "$status" -eq 1 ] || { echo "saved: $heading"; return 1; }
+    [ "$(codex_entries)" = 0 ]
+  done
+  STUB_HEADING='# PR #265 — roofstock/otto-leases-service' tick
+  [ "$status" -eq 0 ]
+  [ "$(codex_entries)" = 1 ]
+}
+
+@test "codex tick: an empty codex-reviewed.json is rebuilt" {
+  : > "$CODEX_REVIEWED"
+  tick
+  [ "$status" -eq 0 ]
+  [ "$(jq -r --arg k "$KEY" '.[$k]' "$CODEX_REVIEWED")" = "$HEAD_OID" ]
 }
