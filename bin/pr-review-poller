@@ -86,7 +86,7 @@ resolve_review_model() {
   fi
 }
 
-read_headless_runtime() {
+read_headless_line() {
   local lines rc=0 value
   lines="$(dockwright runtime 2>/dev/null)" || rc=$?
   if [[ "$rc" -ne 0 ]]; then
@@ -101,14 +101,31 @@ read_headless_runtime() {
   esac
 }
 
+read_runtime() {
+  local value rc=0
+  value="$(dockwright runtime --job pr-review 2>/dev/null)" || rc=$?
+  if [[ "$rc" -eq 2 ]]; then
+    read_headless_line
+    return
+  fi
+  if [[ "$rc" -ne 0 ]]; then
+    echo "dockwright runtime --job pr-review exited rc=$rc"
+    return 1
+  fi
+  case "$value" in
+    claude|codex) echo "$value" ;;
+    *) echo "dockwright runtime --job pr-review printed '$value', neither claude nor codex"; return 1 ;;
+  esac
+}
+
 resolve_runtime() {
   local detail
   if [[ -n "${RUNTIME_FLAG:-}" ]]; then
     RUNTIME="$RUNTIME_FLAG"
-  elif ! RUNTIME="$(read_headless_runtime)"; then
+  elif ! RUNTIME="$(read_runtime)"; then
     detail="$RUNTIME"
     RUNTIME=""
-    local failed="poll FAILED — runtime ($detail); nothing was reviewed; fix [runtime] headless in dockwright.toml or pass 'run --runtime claude|codex'"
+    local failed="poll FAILED — runtime ($detail); nothing was reviewed; fix [runtime.jobs] pr-review or [runtime] headless in dockwright.toml, or pass 'run --runtime claude|codex'"
     echo "[$(date -Iseconds)] $failed"
     notify_failure "$failed"
     exit 1
@@ -307,9 +324,13 @@ Usage:
                                      --verify and --head
   pr-review-poller run --runtime claude|codex
                                      Run this cycle on the named CLI. Without
-                                     the flag the CLI is the headless= line of
-                                     'dockwright runtime'; any other value
-                                     fails the tick before a model starts.
+                                     the flag the CLI is the answer of
+                                     'dockwright runtime --job pr-review'
+                                     ([runtime.jobs] pr-review, then [runtime]
+                                     headless); a dockwright without --job
+                                     gives the headless= line of 'dockwright
+                                     runtime'. Any other value fails the tick
+                                     before a model starts.
                                      On codex the tick is QUIET: each review
                                      goes to the findings log (Runtime: codex),
                                      the head to codex-reviewed.json, and the
@@ -341,8 +362,9 @@ Usage:
                                      ~/worktrees/pr-review-codex, no lock, no
                                      state file, no triage, no GitHub write.
                                      Appends each review to the findings log
-                                     and prints the log path and the 5-hour
-                                     window usage. Exit 1 when any PR was not
+                                     and prints the log path and the usage of
+                                     the account's primary window. Exit 1 when
+                                     any PR was not
                                      reviewed
   pr-review-poller prune             Delete findings logs for PRs that are no
                                      longer OPEN (MERGED or CLOSED). Runs
@@ -399,7 +421,7 @@ cmd_status() {
   echo "  REVIEW_FREQUENCY: $REVIEW_FREQUENCY"
   echo "  INFLIGHT_TTL:     $INFLIGHT_TTL"
   local status_runtime
-  status_runtime="$(read_headless_runtime 2>/dev/null)" || status_runtime="unknown"
+  status_runtime="$(read_runtime 2>/dev/null)" || status_runtime="unknown"
   echo "runtime:          $status_runtime"
   if [[ "$CODEX_POST" == "1" ]]; then
     echo "codex posting:    on (CODEX_POST=1 in $CONFIG_FILE)"
