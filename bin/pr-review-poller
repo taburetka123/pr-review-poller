@@ -148,6 +148,7 @@ codex_append_review() {
   CODEX_REVIEW_COMMIT=""
   CODEX_REVIEW_LOG=""
   [[ -f "$result" ]] || return 1
+  [[ -f "$PR_REVIEW_RESULT_DIR/$number.ctx/prefetch-ok" ]] || return 1
   status="$(grep -m1 '^Status:' "$result")" || return 1
   [[ "$status" == "Status: completed" ]] || return 1
   commit="$(sed -n '1s/^Reviewed-Commit: //p' "$result")"
@@ -163,6 +164,9 @@ codex_report_unsaved() {
   local result="$PR_REVIEW_RESULT_DIR/$number.md" err="$PR_REVIEW_RESULT_DIR/$number.err" status="no result file"
   if [[ -f "$result" ]]; then
     status="$(grep -m1 '^Status:' "$result" 2>/dev/null || echo "no Status line")"
+  fi
+  if [[ ! -f "$PR_REVIEW_RESULT_DIR/$number.ctx/prefetch-ok" ]]; then
+    status="$status; no Codex context marker: $RUN_SCRIPT did not run its Codex branch"
   fi
   echo "[$(date -Iseconds)] ERROR: Codex review of $owner/$repo#$number not saved ($status)"
   if [[ -s "$err" ]]; then

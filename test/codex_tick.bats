@@ -27,6 +27,7 @@ tee -a "${RUN_ALL_INPUT:?}" | while IFS=$'\t' read -r repo pr branch slug head s
   [ -z "$pr" ] && continue
   printf 'Reviewed-Commit: %s\n# PR #%s\n\n%s\nREVIEW-BODY-MARK\n' "${STUB_REVIEWED_COMMIT:-${head#head=}}" "$pr" "${STUB_RESULT_STATUS:-Status: completed}" > "$PR_REVIEW_RESULT_DIR/$pr.md"
   mkdir -p "$PR_REVIEW_RESULT_DIR/$pr.ctx"
+  [ -n "${STUB_NO_MARKER:-}" ] || : > "$PR_REVIEW_RESULT_DIR/$pr.ctx/prefetch-ok"
   echo "${STUB_ERR_TEXT:-quiet}" > "$PR_REVIEW_RESULT_DIR/$pr.err"
 done
 echo "pr-review-run-all: completed"
@@ -320,4 +321,13 @@ assert_no_model_started() {
   [ "$status" -eq 2 ]
   [ ! -e "$RUN_ALL_INPUT" ]
   [ ! -e "$BATS_TEST_TMPDIR/claude-argv" ]
+}
+
+@test "codex tick: a result the Codex reviewer branch did not produce is not saved" {
+  STUB_NO_MARKER=1 tick
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"poll FAILED — codex: 1 review(s) not saved"* ]]
+  [[ "$output" == *"no Codex context marker"* ]]
+  [ "$(codex_entries)" = 0 ]
+  [ ! -e "$CODEX_REVIEWED" ]
 }

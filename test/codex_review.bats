@@ -32,6 +32,7 @@ status="Status: completed"
 [ "$2" = "${STUB_FAIL_PR:-none}" ] && status="Status: error (codex exit=1)"
 printf 'Reviewed-Commit: dc2354f0f3270e27d8b06cdd3801c1e7f6b69e28\n# PR #%s\n\n%s\nREVIEW-BODY-%s\n' "$2" "$status" "$2" > "$PR_REVIEW_RESULT_DIR/$2.md"
 mkdir -p "$PR_REVIEW_RESULT_DIR/$2.ctx"
+: > "$PR_REVIEW_RESULT_DIR/$2.ctx/prefetch-ok"
 printf 'dockwright run-once: codex account=corp primary_pct=12->15\nsome noise\nERR-TAIL-MARK-%s\ntokens used\n18 109\n' "$2" > "$PR_REVIEW_RESULT_DIR/$2.err"
 RUN
   chmod +x "$PR_REVIEW_RUN_SCRIPT"
