@@ -33,6 +33,22 @@ Seven layered checks prevent duplicate reviews, mid-push reviews, reviews of oth
 
 The frequency gate is stamped with the tick's start time only after `poll done`; it passes 300 s early. A `poll FAILED` tick leaves no stamp, releases its own `[in-flight]` entries and shows a macOS notification, so the next hourly tick retries.
 
+The loop has no stop file. `pr-review-poller stop` unloads the launchd job, and that is the kill switch.
+
+### Running on Codex
+
+The CLI of a tick is the `headless=` line that `dockwright runtime` prints (`[runtime] headless` in `dockwright.toml`), or `run --runtime claude|codex` for one run. Any other value, or a failed `dockwright runtime`, ends the tick with `poll FAILED — runtime` before a model starts: an unknown value never means Claude. `run --head` refuses on Codex. On Claude the tick works as described above.
+
+- **A Codex tick is quiet by default: nothing reaches GitHub or Slack.** The poller appends each completed review to the PR's findings log as an entry with `Runtime: codex` and `Action: NONE — Codex, posting off`, records the reviewed head in `~/.local/state/pr-review-poller/codex-reviewed.json`, and ends before the triage and before the team re-request. A later quiet tick skips a PR whose head is recorded there. The PR stays out of `held.json`, so the loop reviews it again, and posts, once the CLI is Claude again. A queued request file stays.
+- **Posting on Codex has one switch:** the exact line `CODEX_POST=1` in `config.env`. A `CODEX_POST` environment variable, another value such as `true`, and `--post` do not turn it on, and a `--verify` tick is quiet whatever the file says. With the switch on, the triage runs on Codex through `dockwright run-once --tools post` and sends no Slack message.
+- **The reviewer on Codex** gets the PR, its comments, its reviews and its tickets as files that `pr-review-prefetch` wrote, and runs in a read-only sandbox with no network and no GitHub or Jira token in its environment. A run that exits non-zero is recorded as `Status: error`, never as a review. A reviewer error ends the tick with `poll FAILED — codex: <n> review(s) not saved`. The run starts only on a Codex account whose rule in `[[codex.accounts]]` covers the review worktree.
+
+What the quiet tick does not cover: the macOS Keychain was not measured from inside the sandbox. A token read there has no network to leave by, but it could appear in the review text, which stays in the local findings log.
+
+What the posting switch does not cover: the same residual paths as a Claude tick. Only the skill's instructions hold the posting rules, the triage session holds the work account's GitHub token with network access, and a PR's own files (`AGENTS.md` included) reach the model as text under review. The posting path has run only against stubs: the first tick after `CODEX_POST=1` is its first run on GitHub.
+
+`pr-review-poller codex-review <pr-url>…` reviews the named open PRs on Codex for a side-by-side read. It uses worktrees under `~/worktrees/pr-review-codex` and its own result directory, takes no lock, changes no state file, runs no triage and writes nothing to GitHub. Each review lands in the findings log with `Action: NONE — comparison`, and the command prints the log path and the 5-hour-window usage of the run (`primary_pct=<before>-><after>`). It exits 1 when any PR was not reviewed.
+
 ## Install
 
 ```
@@ -64,6 +80,7 @@ pr-review-poller run --head   # debug of the skill only; with no PR URLs the tri
 pr-review-poller logs         # tail -F the stdout log
 pr-review-poller config       # print the config file
 pr-review-poller request <pr-url>   # queue one named PR for the next tick
+pr-review-poller codex-review <pr-url>…   # review named PRs on Codex into the findings log; posts nothing
 pr-review-poller help
 ```
 
@@ -72,6 +89,7 @@ Ad-hoc override:
 ```
 pr-review-poller run --min-commit-age 0   # disable age gate for this single run
 pr-review-poller run --force              # bypass the frequency gate for this single run
+pr-review-poller run --runtime codex      # run this cycle on Codex (or claude), whatever [runtime] headless says
 pr-review-poller run --no-post            # do not post this run: POST decisions become HOLD,
                                           # APPROVE still approves. Default posts, except --verify and --head
 ```

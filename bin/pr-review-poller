@@ -13,6 +13,7 @@ LAST_PRUNE_FILE="$STATE_DIR/last-prune.epoch"
 LEDGER_FILE="$STATE_DIR/held.json"
 TEAM_REQUESTS_FILE="$STATE_DIR/team-requests.json"
 REVIEWED_FILE="$STATE_DIR/reviewed.json"
+CODEX_REVIEWED_FILE="$STATE_DIR/codex-reviewed.json"
 REQUESTED_DIR="$STATE_DIR/requested.d"
 STDOUT_LOG="$HOME/worktrees/.pr-review-poller-stdout.log"
 STDERR_LOG="$HOME/worktrees/.pr-review-poller-stderr.log"
@@ -22,6 +23,9 @@ CLAUDE_DEFAULT="${PR_REVIEW_POLLER_CLAUDE_DEFAULT:-$REAL_CLAUDE}"
 CLAUDE="${PR_REVIEW_POLLER_CLAUDE:-$CLAUDE_DEFAULT}"
 RUN_ALL_SCRIPT="${PR_REVIEW_RUN_ALL:-$HOME/.claude/scripts/pr-review-run-all}"
 WORKTREE_SCRIPT="${PR_REVIEW_WORKTREE_SCRIPT:-$HOME/.claude/scripts/pr-review-worktree}"
+RUN_SCRIPT="${PR_REVIEW_RUN_SCRIPT:-$HOME/.claude/scripts/pr-review-run}"
+FINDINGS_APPEND_SCRIPT="${PR_REVIEW_FINDINGS_APPEND:-$HOME/.claude/scripts/pr-review-findings-append}"
+SKILLS_DIR="${PR_REVIEW_SKILLS_DIR:-$HOME/.claude/skills}"
 MCP_CONFIG_SCRIPT="${PR_REVIEW_MCP_CONFIG_SCRIPT:-$HOME/.claude/scripts/pr-review-mcp-config}"
 # The two map overrides are read from the environment HERE, before load_config
 # sources config.env, so a PR_REVIEW_*_CSV line there is ignored (tests set
@@ -31,10 +35,12 @@ OWNED_CSV_OVERRIDE="${PR_REVIEW_OWNED_CSV:-}"
 PODS_CSV_OVERRIDE="${PR_REVIEW_PODS_CSV:-}"
 
 load_config() {
+  unset CODEX_POST
   if [[ -f "$CONFIG_FILE" ]]; then
     # shellcheck disable=SC1090
     source "$CONFIG_FILE"
   fi
+  [[ "${CODEX_POST:-}" == "1" ]] || CODEX_POST=0
   MIN_COMMIT_AGE="${MIN_COMMIT_AGE:-40m}"
   REVIEW_FREQUENCY="${REVIEW_FREQUENCY:-2h}"
   INFLIGHT_TTL="${INFLIGHT_TTL:-1h}"
@@ -74,6 +80,119 @@ resolve_review_model() {
     notify_failure "$failed"
     exit 1
   fi
+}
+
+read_headless_runtime() {
+  local lines rc=0 value
+  lines="$(dockwright runtime 2>/dev/null)" || rc=$?
+  if [[ "$rc" -ne 0 ]]; then
+    echo "dockwright runtime exited rc=$rc"
+    return 1
+  fi
+  value="$(printf '%s\n' "$lines" | sed -n 's/^headless=//p' | head -n 1)"
+  case "$value" in
+    claude|codex) echo "$value" ;;
+    "") echo "dockwright runtime printed no headless= line"; return 1 ;;
+    *) echo "headless=$value is neither claude nor codex"; return 1 ;;
+  esac
+}
+
+resolve_runtime() {
+  local detail
+  if [[ -n "${RUNTIME_FLAG:-}" ]]; then
+    RUNTIME="$RUNTIME_FLAG"
+  elif ! RUNTIME="$(read_headless_runtime)"; then
+    detail="$RUNTIME"
+    RUNTIME=""
+    local failed="poll FAILED — runtime ($detail); nothing was reviewed; fix [runtime] headless in dockwright.toml or pass 'run --runtime claude|codex'"
+    echo "[$(date -Iseconds)] $failed"
+    notify_failure "$failed"
+    exit 1
+  fi
+  export PR_REVIEW_RUNTIME="$RUNTIME"
+}
+
+load_jira_token() {
+  local mcp_env="$HOME/.claude/secrets/mcp.env"
+  JIRA_TOKEN_SOURCE="$mcp_env"
+  JIRA_API_TOKEN="$(unset JIRA_API_TOKEN; . "$mcp_env" >/dev/null 2>&1; printf %s "${JIRA_API_TOKEN:-}")" || JIRA_API_TOKEN=""
+  if [[ -z "$JIRA_API_TOKEN" || "$JIRA_API_TOKEN" == "REPLACE_ME" ]]; then
+    unset JIRA_API_TOKEN
+    return 1
+  fi
+  export JIRA_API_TOKEN READ_ONLY_MODE=true
+  echo "[$(date -Iseconds)] loaded the Jira token from $mcp_env with READ_ONLY_MODE=true"
+}
+
+codex_role_render() {
+  local lines arg render=()
+  CODEX_SYSTEM_FILE=()
+  if lines="$(dockwright role-args GenericWorker --launch lane --cwd "$1" --render-only)"; then
+    while IFS= read -r arg; do
+      if [[ -n "$arg" ]]; then render+=("$arg"); fi
+    done <<<"$lines"
+  fi
+  if [[ "${#render[@]}" -eq 2 && "${render[0]}" == "--append-system-prompt-file" ]]; then
+    CODEX_SYSTEM_FILE=(--system-file "${render[1]}")
+  else
+    echo "[$(date -Iseconds)] role-args GenericWorker --launch lane --cwd $1 --render-only gave no render; the Codex triage launches without a role"
+  fi
+}
+
+codex_append_review() {
+  local owner="$1" repo="$2" number="$3" action="$4"
+  local result="$PR_REVIEW_RESULT_DIR/$number.md" status commit
+  CODEX_REVIEW_COMMIT=""
+  CODEX_REVIEW_LOG=""
+  [[ -f "$result" ]] || return 1
+  status="$(grep -m1 '^Status:' "$result")" || return 1
+  [[ "$status" == "Status: completed" ]] || return 1
+  commit="$(sed -n '1s/^Reviewed-Commit: //p' "$result")"
+  CODEX_REVIEW_LOG="$({
+    printf 'Runtime: codex\nCommit: %s\nAction: %s\n\n' "${commit:-unknown}" "$action"
+    tail -n +2 "$result"
+  } | "$FINDINGS_APPEND_SCRIPT" "$owner" "$repo" "$number")" || return 1
+  CODEX_REVIEW_COMMIT="$commit"
+}
+
+codex_report_unsaved() {
+  local owner="$1" repo="$2" number="$3"
+  local result="$PR_REVIEW_RESULT_DIR/$number.md" err="$PR_REVIEW_RESULT_DIR/$number.err" status="no result file"
+  if [[ -f "$result" ]]; then
+    status="$(grep -m1 '^Status:' "$result" 2>/dev/null || echo "no Status line")"
+  fi
+  echo "[$(date -Iseconds)] ERROR: Codex review of $owner/$repo#$number not saved ($status)"
+  if [[ -s "$err" ]]; then
+    tail -n 20 "$err" | sed 's/^/  /'
+  fi
+}
+
+codex_save_reviews() {
+  local survivor rest owner repo number head key tmp failed=0
+  for survivor in "$@"; do
+    rest="$survivor"
+    owner="${rest%%$'\t'*}";  rest="${rest#*$'\t'}"
+    repo="${rest%%$'\t'*}";   rest="${rest#*$'\t'}"
+    number="${rest%%$'\t'*}"; rest="${rest#*$'\t'}"
+    head="${rest%%$'\t'*}"
+    if ! codex_append_review "$owner" "$repo" "$number" "NONE — Codex, posting off"; then
+      codex_report_unsaved "$owner" "$repo" "$number"
+      failed=$((failed + 1))
+      continue
+    fi
+    if [[ "$VERIFY" != "1" && "$CODEX_REVIEW_COMMIT" == "$head" ]]; then
+      key="$owner/$repo#$number"
+      mkdir -p "$(dirname "$CODEX_REVIEWED_FILE")"
+      [[ -f "$CODEX_REVIEWED_FILE" ]] || echo '{}' > "$CODEX_REVIEWED_FILE"
+      tmp="$(mktemp)"
+      if ! { jq --arg key "$key" --arg head "$head" '.[$key] = $head' "$CODEX_REVIEWED_FILE" > "$tmp" 2>/dev/null && mv "$tmp" "$CODEX_REVIEWED_FILE"; }; then
+        rm -f "$tmp"
+        echo "[$(date -Iseconds)] WARN: could not record $key in $CODEX_REVIEWED_FILE; the next quiet Codex tick reviews it again"
+      fi
+    fi
+  done
+  [[ "$failed" -gt 255 ]] && failed=255
+  return "$failed"
 }
 
 append_role_flags() {
@@ -173,6 +292,21 @@ Usage:
                                      posts, except under --verify and --head
   pr-review-poller run --post        Post (the default). Incompatible with
                                      --verify and --head
+  pr-review-poller run --runtime claude|codex
+                                     Run this cycle on the named CLI. Without
+                                     the flag the CLI is the headless= line of
+                                     'dockwright runtime'; any other value
+                                     fails the tick before a model starts.
+                                     On codex the tick is QUIET: each review
+                                     goes to the findings log (Runtime: codex),
+                                     the head to codex-reviewed.json, and the
+                                     tick ends before the triage — nothing
+                                     reaches GitHub or Slack. Only the exact
+                                     line CODEX_POST=1 in the config file
+                                     makes a codex tick run the triage and
+                                     post; the environment, --post and any
+                                     other value do not, and --verify stays
+                                     quiet. --head refuses on codex
   pr-review-poller logs [-n N]       Tail the stdout log (follow mode)
   pr-review-poller findings          List recent PR-findings logs (mtime sort)
   pr-review-poller findings <pr>     Print findings log for a PR. <pr> is a
@@ -188,6 +322,15 @@ Usage:
                                      the author and code-owner gates. Last
                                      line: 'queued <owner>/<repo>#<n>' (exit 0)
                                      or 'not queued: <reason>' (exit 4)
+  pr-review-poller codex-review <pr-url>...
+                                     Review the named open PRs on codex for a
+                                     comparison: own worktrees under
+                                     ~/worktrees/pr-review-codex, no lock, no
+                                     state file, no triage, no GitHub write.
+                                     Appends each review to the findings log
+                                     and prints the log path and the 5-hour
+                                     window usage. Exit 1 when any PR was not
+                                     reviewed
   pr-review-poller prune             Delete findings logs for PRs that are no
                                      longer OPEN (MERGED or CLOSED). Runs
                                      automatically once/24h during 'run'
@@ -242,6 +385,14 @@ cmd_status() {
   echo "  MIN_COMMIT_AGE:   $MIN_COMMIT_AGE"
   echo "  REVIEW_FREQUENCY: $REVIEW_FREQUENCY"
   echo "  INFLIGHT_TTL:     $INFLIGHT_TTL"
+  local status_runtime
+  status_runtime="$(read_headless_runtime 2>/dev/null)" || status_runtime="unknown"
+  echo "runtime:          $status_runtime"
+  if [[ "$CODEX_POST" == "1" ]]; then
+    echo "codex posting:    on (CODEX_POST=1 in $CONFIG_FILE)"
+  else
+    echo "codex posting:    off"
+  fi
 
   if [[ -f "$LAST_RUN_FILE" ]]; then
     LAST_EPOCH=$(cat "$LAST_RUN_FILE" 2>/dev/null || echo 0)
@@ -1040,6 +1191,12 @@ filter_prs() {
       continue
     fi
 
+    if [[ "${CODEX_QUIET:-0}" == "1" && -f "$CODEX_REVIEWED_FILE" ]] \
+       && [[ "$(jq -r --arg key "$owner/$repo#$number" '.[$key] // empty' "$CODEX_REVIEWED_FILE" 2>/dev/null)" == "$head_oid" ]]; then
+      echo "  skip #$number ($owner/$repo): codex-reviewed at HEAD ${head_oid:0:7}"
+      continue
+    fi
+
     local team_requests
     if ! team_requests=$(owned_team_requests "$info" "$owner" "$me"); then
       echo "  skip #$number ($owner/$repo): could not read its requested teams or his membership in them"
@@ -1438,7 +1595,8 @@ cleanup_dispatched() {
   for survivor in "$@"; do
     IFS=$'\t' read -r _o _r _n _rest <<<"$survivor"
     "$WORKTREE_SCRIPT" cleanup "$_r" "$_n" >/dev/null 2>&1 || true
-    rm -f "$PR_REVIEW_RESULT_DIR/$_n.md"
+    rm -f "$PR_REVIEW_RESULT_DIR/$_n.md" "$PR_REVIEW_RESULT_DIR/$_n.err"
+    rm -rf "$PR_REVIEW_RESULT_DIR/$_n.ctx"
   done
 }
 
@@ -1449,9 +1607,11 @@ cmd_run() {
   POST=""
   FORCE=0
   VERIFY=0
+  RUNTIME_FLAG=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --head) MODE="head"; shift ;;
+      --runtime) RUNTIME_FLAG="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
       --min-commit-age) MIN_COMMIT_AGE="$2"; shift 2 ;;
       --frequency) REVIEW_FREQUENCY="$2"; shift 2 ;;
       --post) POST=1; shift ;;
@@ -1465,6 +1625,10 @@ cmd_run() {
     echo "--verify and --post are mutually exclusive" >&2
     exit 2
   fi
+  case "$RUNTIME_FLAG" in
+    ""|claude|codex) ;;
+    *) echo "--runtime takes claude or codex, not '$RUNTIME_FLAG'" >&2; exit 2 ;;
+  esac
   if [[ "$VERIFY" == "1" && "$MODE" == "head" ]]; then
     echo "--verify does not compose with --head (head mode is the legacy in-session path)" >&2
     exit 2
@@ -1477,6 +1641,19 @@ cmd_run() {
     if [[ "$VERIFY" == "1" || "$MODE" == "head" ]]; then POST=0; else POST=1; fi
   fi
   resolve_review_model
+  resolve_runtime
+  if [[ "$RUNTIME" == "codex" && "$MODE" == "head" ]]; then
+    echo "--head runs the legacy in-session claude flow and does not run on codex" >&2
+    exit 2
+  fi
+  CODEX_QUIET=0
+  if [[ "$RUNTIME" == "codex" ]] && [[ "$CODEX_POST" != "1" || "$VERIFY" == "1" ]]; then
+    CODEX_QUIET=1
+  fi
+  NO_WRITE=0
+  if [[ "$VERIFY" == "1" || "$CODEX_QUIET" == "1" ]]; then
+    NO_WRITE=1
+  fi
 
   SLASH="/kezoo-review-prs --auto --min-commit-age ${MIN_COMMIT_AGE}"
 
@@ -1549,6 +1726,13 @@ OSA
   TICK_START=$(date +%s)
   TICK_START_UTC=$(date -u -r "$TICK_START" +%Y-%m-%dT%H:%M:%SZ)
   echo "[$(date -Iseconds)] poll start (min-commit-age=$MIN_COMMIT_AGE, frequency=$REVIEW_FREQUENCY, post=$POST, verify=$VERIFY, cwd=$WORK_CWD, gh_user=$WORK_GH_USER)"
+  if [[ "$RUNTIME" == "codex" ]]; then
+    if [[ "$CODEX_QUIET" == "1" ]]; then
+      echo "[$(date -Iseconds)] runtime codex, quiet: reviews go to the findings log; no triage, no GitHub or Slack write this tick"
+    else
+      echo "[$(date -Iseconds)] runtime codex with CODEX_POST=1: the triage runs on Codex and posts"
+    fi
+  fi
 
   # Daily housekeeping: drop findings logs for PRs that are no longer open.
   # Independent of the review frequency gate; runs at most once/24h.
@@ -1622,27 +1806,24 @@ OSA
     PODS_GATE_FAILED=1
   fi
   rm -f "$pods_out"
-  restore_team_requests "$TEAM_REQUESTS_FILE" "$WORK_GH_USER" "$VERIFY"
+  restore_team_requests "$TEAM_REQUESTS_FILE" "$WORK_GH_USER" "$NO_WRITE"
 
   if [[ "$VERIFY" != "1" ]]; then
     # Only Jira: reviewers need it to read tickets, and no session gets the file's other secrets from here.
-    local _mcp_env="$HOME/.claude/secrets/mcp.env"
-    JIRA_API_TOKEN="$(unset JIRA_API_TOKEN; . "$_mcp_env" >/dev/null 2>&1; printf %s "${JIRA_API_TOKEN:-}")" || JIRA_API_TOKEN=""
-    if [[ -z "$JIRA_API_TOKEN" || "$JIRA_API_TOKEN" == "REPLACE_ME" ]]; then
-      unset JIRA_API_TOKEN
-      local _failed="poll FAILED — no usable JIRA_API_TOKEN in $_mcp_env; nothing was reviewed, no PR was claimed and the frequency gate was not stamped; set it there, then the next hourly tick retries, or 'pr-review-poller run --force' now"
+    if ! load_jira_token; then
+      local _failed="poll FAILED — no usable JIRA_API_TOKEN in $JIRA_TOKEN_SOURCE; nothing was reviewed, no PR was claimed and the frequency gate was not stamped; set it there, then the next hourly tick retries, or 'pr-review-poller run --force' now"
       echo "[$(date -Iseconds)] $_failed"
       notify_failure "$_failed"
       exit 1
     fi
-    export JIRA_API_TOKEN READ_ONLY_MODE=true
-    echo "[$(date -Iseconds)] loaded the Jira token from $_mcp_env with READ_ONLY_MODE=true"
-    MCP_CONFIG_JSON="$("$MCP_CONFIG_SCRIPT")" || MCP_CONFIG_JSON=""
-    if [[ -z "$MCP_CONFIG_JSON" ]]; then
-      local _mcp_failed="poll FAILED — $MCP_CONFIG_SCRIPT printed no MCP config; nothing was reviewed, no PR was claimed and the frequency gate was not stamped; fix it, then the next hourly tick retries, or 'pr-review-poller run --force' now"
-      echo "[$(date -Iseconds)] $_mcp_failed"
-      notify_failure "$_mcp_failed"
-      exit 1
+    if [[ "$RUNTIME" == "claude" ]]; then
+      MCP_CONFIG_JSON="$("$MCP_CONFIG_SCRIPT")" || MCP_CONFIG_JSON=""
+      if [[ -z "$MCP_CONFIG_JSON" ]]; then
+        local _mcp_failed="poll FAILED — $MCP_CONFIG_SCRIPT printed no MCP config; nothing was reviewed, no PR was claimed and the frequency gate was not stamped; fix it, then the next hourly tick retries, or 'pr-review-poller run --force' now"
+        echo "[$(date -Iseconds)] $_mcp_failed"
+        notify_failure "$_mcp_failed"
+        exit 1
+      fi
     fi
   fi
 
@@ -1745,7 +1926,8 @@ OSA
   mkdir -p "$PR_REVIEW_RESULT_DIR"
   for survivor in "${FILTER_SURVIVORS[@]}"; do
     IFS=$'\t' read -r _o _r _n _rest <<<"$survivor"
-    rm -f "$PR_REVIEW_RESULT_DIR/$_n.md"
+    rm -f "$PR_REVIEW_RESULT_DIR/$_n.md" "$PR_REVIEW_RESULT_DIR/$_n.err"
+    rm -rf "$PR_REVIEW_RESULT_DIR/$_n.ctx"
   done
 
   echo "[$(date -Iseconds)] launching ${#FILTER_SURVIVORS[@]} reviewer(s) via $RUN_ALL_SCRIPT"
@@ -1758,39 +1940,82 @@ OSA
     exit 1
   fi
 
+  if [[ "$CODEX_QUIET" == "1" ]]; then
+    local _unsaved=0 _stale=0
+    codex_save_reviews "${FILTER_SURVIVORS[@]}" || _unsaved=$?
+    release_inflight "${FILTER_SURVIVORS[@]}"
+    assert_findings_fresh "$TICK_START" "${FILTER_SURVIVORS[@]}" || _stale=$?
+    cleanup_dispatched "${FILTER_SURVIVORS[@]}"
+    [[ "$_stale" -gt "$_unsaved" ]] && _unsaved="$_stale"
+    if [[ "$_unsaved" -gt 0 ]]; then
+      _failed="poll FAILED — codex: $_unsaved review(s) not saved; nothing was posted; the next hourly tick retries them, or 'pr-review-poller run --force' now"
+      echo "[$(date -Iseconds)] $_failed"
+      notify_failure "$_failed"
+      exit 1
+    fi
+    mkdir -p "$(dirname "$LAST_RUN_FILE")"
+    echo "$TICK_START" > "$LAST_RUN_FILE"
+    echo "[$(date -Iseconds)] poll done (codex, nothing posted)"
+    exit 0
+  fi
+
   # Triage only: the reviewers already ran, so the claude session is short and
   # never holds a long foreground call. Model pinned: reviews post PUBLIC PR
   # comments; effort medium is plenty for rule-driven triage.
   [[ "$POST" == "1" ]] && SLASH="$SLASH --post"
   SLASH="$SLASH --reviews-pre-run"
-  CLAUDE_FLAGS=()
-  role_rc=0
-  append_role_flags || role_rc=$?
-  if [[ "$role_rc" -ne 0 ]]; then
-    _failed="poll FAILED — role-args GenericWorker --launch lane refused rc=$role_rc at triage time; nothing was triaged; ${#_pr_urls[@]} PR(s) released from in-flight; run 'dockwright role-args GenericWorker --launch lane' to see why; the next hourly tick retries them, or fix it and 'pr-review-poller run --force' now"
-    echo "[$(date -Iseconds)] $_failed"
-    cleanup_dispatched "${FILTER_SURVIVORS[@]}"
-    release_inflight "${FILTER_SURVIVORS[@]}"
-    notify_failure "$_failed"
-    exit 1
+  local rc=0 _triage="claude"
+  if [[ "$RUNTIME" == "codex" ]]; then
+    _triage="codex"
+    local _triage_dir="$SKILLS_DIR/kezoo-review-prs" _triage_file
+    for _triage_file in "$_triage_dir/codex-preamble.md" "$_triage_dir/SKILL.md"; do
+      if [[ ! -r "$_triage_file" ]]; then
+        _failed="poll FAILED — the Codex triage prompt file $_triage_file is missing; nothing was triaged; ${#_pr_urls[@]} PR(s) released from in-flight; the next hourly tick retries them"
+        echo "[$(date -Iseconds)] $_failed"
+        cleanup_dispatched "${FILTER_SURVIVORS[@]}"
+        release_inflight "${FILTER_SURVIVORS[@]}"
+        notify_failure "$_failed"
+        exit 1
+      fi
+    done
+    codex_role_render "$WORK_CWD"
+    echo "[$(date -Iseconds)] invoking dockwright run-once --runtime codex --tools post for triage of ${#_pr_urls[@]} PR(s): $SLASH ${_pr_urls[*]}"
+    {
+      cat "$_triage_dir/codex-preamble.md" "$_triage_dir/SKILL.md"
+      printf '\nArguments: %s\n' "${SLASH#/kezoo-review-prs } ${_pr_urls[*]}"
+    } | dockwright run-once --runtime codex --model "$REVIEW_MODEL" --effort medium --tools post --bind-cwd \
+        ${CODEX_SYSTEM_FILE[@]+"${CODEX_SYSTEM_FILE[@]}"} \
+        --add-dir "$STATE_DIR" --add-dir "$FINDINGS_DIR" --add-dir "$PR_REVIEW_RESULT_DIR" \
+        --timeout 1800 || rc=$?
+  else
+    CLAUDE_FLAGS=()
+    role_rc=0
+    append_role_flags || role_rc=$?
+    if [[ "$role_rc" -ne 0 ]]; then
+      _failed="poll FAILED — role-args GenericWorker --launch lane refused rc=$role_rc at triage time; nothing was triaged; ${#_pr_urls[@]} PR(s) released from in-flight; run 'dockwright role-args GenericWorker --launch lane' to see why; the next hourly tick retries them, or fix it and 'pr-review-poller run --force' now"
+      echo "[$(date -Iseconds)] $_failed"
+      cleanup_dispatched "${FILTER_SURVIVORS[@]}"
+      release_inflight "${FILTER_SURVIVORS[@]}"
+      notify_failure "$_failed"
+      exit 1
+    fi
+    CLAUDE_FLAGS+=(--model "$REVIEW_MODEL" --effort medium --setting-sources user)
+    # VERIFY: no MCP servers at all — harness-enforced, so mcp github/slack write
+    # tools do not exist in the triage session (layer 1 of the write block).
+    if [[ "$VERIFY" == "1" ]]; then
+      CLAUDE_FLAGS+=(--strict-mcp-config --mcp-config '{"mcpServers":{}}')
+    fi
+    echo "[$(date -Iseconds)] invoking claude (${CLAUDE_FLAGS[*]}) for triage of ${#_pr_urls[@]} PR(s): $SLASH ${_pr_urls[*]}"
+    # Added after the log line, so the JSON stays out of the tick log.
+    [[ "$VERIFY" == "1" ]] || CLAUDE_FLAGS+=(--mcp-config "$MCP_CONFIG_JSON")
+    resolve_claude
+    "$CLAUDE" "${CLAUDE_FLAGS[@]}" -p "$SLASH ${_pr_urls[*]}" || rc=$?
   fi
-  CLAUDE_FLAGS+=(--model "$REVIEW_MODEL" --effort medium --setting-sources user)
-  # VERIFY: no MCP servers at all — harness-enforced, so mcp github/slack write
-  # tools do not exist in the triage session (layer 1 of the write block).
-  if [[ "$VERIFY" == "1" ]]; then
-    CLAUDE_FLAGS+=(--strict-mcp-config --mcp-config '{"mcpServers":{}}')
-  fi
-  echo "[$(date -Iseconds)] invoking claude (${CLAUDE_FLAGS[*]}) for triage of ${#_pr_urls[@]} PR(s): $SLASH ${_pr_urls[*]}"
-  # Added after the log line, so the JSON stays out of the tick log.
-  [[ "$VERIFY" == "1" ]] || CLAUDE_FLAGS+=(--mcp-config "$MCP_CONFIG_JSON")
-  resolve_claude
-  local rc=0
-  "$CLAUDE" "${CLAUDE_FLAGS[@]}" -p "$SLASH ${_pr_urls[*]}" || rc=$?
   if [[ "$VERIFY" == "1" ]]; then
     release_verify_ticket_holds "${FILTER_SURVIVORS[@]}"
   fi
   pin_held_to_admitted_head "${FILTER_SURVIVORS[@]}"
-  restore_team_requests "$TEAM_REQUESTS_FILE" "$WORK_GH_USER" "$VERIFY"
+  restore_team_requests "$TEAM_REQUESTS_FILE" "$WORK_GH_USER" "$NO_WRITE"
 
   # Assert BEFORE cleanup (it reads result files), clean up BEFORE any exit
   # (spec-review F2: cleanup sequenced after exit 1 is dead code on exactly the
@@ -1821,7 +2046,7 @@ OSA
         _held=$((_held + 1))
       fi
     done
-    _failed="poll FAILED — claude triage exited rc=$rc; $_inflight PR(s) released from in-flight; the next hourly tick retries them, or 'pr-review-poller run --force' now; $_held PR(s) carry the triage's ledger entry ('pr-review-poller status' shows its reason)"
+    _failed="poll FAILED — $_triage triage exited rc=$rc; $_inflight PR(s) released from in-flight; the next hourly tick retries them, or 'pr-review-poller run --force' now; $_held PR(s) carry the triage's ledger entry ('pr-review-poller status' shows its reason)"
     echo "[$(date -Iseconds)] $_failed"
     release_inflight "${FILTER_SURVIVORS[@]}"
     notify_failure "$_failed"
@@ -2011,6 +2236,86 @@ cmd_request() {
   echo "queued $owner/$repo#$n"
 }
 
+cmd_codex_review() {
+  local arg url_re='github\.com/([^/]+)/([^/]+)/pull/([0-9]+)'
+  if [[ $# -eq 0 ]]; then
+    echo "usage: pr-review-poller codex-review <pr-url>..." >&2
+    exit 2
+  fi
+  for arg in "$@"; do
+    if ! [[ "$arg" =~ $url_re ]]; then
+      echo "expected GitHub PR URL, got '$arg'" >&2
+      exit 2
+    fi
+  done
+  load_config
+  local work_cwd me
+  work_cwd="${PR_REVIEW_POLLER_WORK_CWD:-$HOME/projects/work/otto-service-requests-service}"
+  if ! cd "$work_cwd" 2>/dev/null; then
+    echo "work cwd missing ($work_cwd)" >&2
+    exit 1
+  fi
+  me="${PR_REVIEW_POLLER_GH_USER:-aleksandr-beliakov-rs}"
+  if ! GH_TOKEN=$(gh auth token --user "$me" -h github.com 2>&1); then
+    echo "could not get gh token for $me: $GH_TOKEN" >&2
+    exit 1
+  fi
+  export GH_TOKEN
+  load_jira_token || echo "no usable JIRA_API_TOKEN in $JIRA_TOKEN_SOURCE; the tickets come out UNREAD"
+  export PR_REVIEW_RUNTIME=codex PR_REVIEW_REPORT_USAGE=1
+  export PR_REVIEW_WORKTREE_ROOT="${PR_REVIEW_WORKTREE_ROOT:-$HOME/worktrees/pr-review-codex}"
+  PR_REVIEW_RESULT_DIR="$(mktemp -d)"
+  export PR_REVIEW_RESULT_DIR
+  trap 'rm -rf "$PR_REVIEW_RESULT_DIR"' EXIT
+
+  local owner repo n info state branch head worktree err usage tokens failed=0
+  for arg in "$@"; do
+    [[ "$arg" =~ $url_re ]]
+    owner="${BASH_REMATCH[1]}"; repo="${BASH_REMATCH[2]}"; n="${BASH_REMATCH[3]}"
+    echo "[$(date -Iseconds)] codex-review $owner/$repo#$n"
+    if ! info=$(gh pr view "$n" -R "$owner/$repo" --json state,headRefName,headRefOid 2>&1); then
+      echo "  not reviewed: gh pr view failed: $info"
+      failed=$((failed + 1))
+      continue
+    fi
+    state=$(printf '%s' "$info" | jq -r '.state // empty' 2>/dev/null) || state=""
+    branch=$(printf '%s' "$info" | jq -r '.headRefName // empty' 2>/dev/null) || branch=""
+    head=$(printf '%s' "$info" | jq -r '.headRefOid // empty' 2>/dev/null) || head=""
+    if [[ "$state" != "OPEN" || -z "$branch" || -z "$head" ]]; then
+      echo "  not reviewed: $owner/$repo#$n is ${state:-unreadable}, not an OPEN PR with a head"
+      failed=$((failed + 1))
+      continue
+    fi
+    if ! worktree=$("$WORKTREE_SCRIPT" setup "$repo" "$n" "$branch" "$head") || [[ -z "$worktree" ]]; then
+      echo "  not reviewed: worktree setup failed"
+      "$WORKTREE_SCRIPT" cleanup "$repo" "$n" >/dev/null 2>&1 || true
+      failed=$((failed + 1))
+      continue
+    fi
+    worktree="$(printf '%s\n' "$worktree" | tail -n 1)"
+    "$RUN_SCRIPT" "$worktree" "$n" "$owner/$repo" || true
+    err="$PR_REVIEW_RESULT_DIR/$n.err"
+    if codex_append_review "$owner" "$repo" "$n" "NONE — comparison"; then
+      echo "  saved: $CODEX_REVIEW_LOG (commit ${CODEX_REVIEW_COMMIT:-unknown})"
+    else
+      codex_report_unsaved "$owner" "$repo" "$n"
+      failed=$((failed + 1))
+    fi
+    usage=$(grep -m1 '^dockwright run-once: codex account=' "$err" 2>/dev/null) || usage="usage: not reported"
+    echo "  $usage"
+    tokens=$(awk 'found { print; exit } /^tokens used$/ { found = 1 }' "$err" 2>/dev/null) || tokens=""
+    if [[ -n "$tokens" ]]; then
+      echo "  tokens used: $tokens"
+    fi
+    "$WORKTREE_SCRIPT" cleanup "$repo" "$n" >/dev/null 2>&1 || true
+    rm -rf "$PR_REVIEW_RESULT_DIR/$n.md" "$PR_REVIEW_RESULT_DIR/$n.err" "$PR_REVIEW_RESULT_DIR/$n.ctx"
+  done
+  if [[ "$failed" -gt 0 ]]; then
+    echo "[$(date -Iseconds)] codex-review: $failed of $# PR(s) not reviewed"
+    exit 1
+  fi
+}
+
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
   SUB="${1:-status}"
   [[ $# -gt 0 ]] && shift
@@ -2024,6 +2329,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     findings)   cmd_findings   "$@" ;;
     clear-hold) cmd_clear_hold "$@" ;;
     request)    cmd_request    "$@" ;;
+    codex-review) cmd_codex_review "$@" ;;
     prune)      cmd_prune      "$@" ;;
     config)     cmd_config     "$@" ;;
     help|-h|--help) cmd_help ;;
