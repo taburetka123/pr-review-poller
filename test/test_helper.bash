@@ -117,6 +117,11 @@ OSA
 printf '%s\n' "\$*" >> "$BATS_TEST_TMPDIR/dockwright-calls"
 if [ "\$1" = runtime ]; then
   [ "\${STUB_RUNTIME_RC:-0}" = 0 ] || exit "\$STUB_RUNTIME_RC"
+  if [ "\$2 \$3" = "--job pr-review" ]; then
+    [ "\${STUB_JOB_RC:-0}" = 0 ] || exit "\$STUB_JOB_RC"
+    printf '%s\n' "\${STUB_JOB:-\${STUB_HEADLESS:-claude}}"
+    exit 0
+  fi
   printf '%s\n' default=claude manager=claude "headless=\${STUB_HEADLESS:-claude}"
   exit 0
 fi

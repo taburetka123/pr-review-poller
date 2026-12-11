@@ -263,6 +263,37 @@ assert_no_model_started() {
   assert_no_model_started
 }
 
+@test "tick: the pr-review job key picks the CLI" {
+  STUB_JOB=codex STUB_HEADLESS=claude tick
+  assert_quiet_tick_saved
+  grep -qx 'runtime --job pr-review' "$BATS_TEST_TMPDIR/dockwright-calls"
+  ! grep -qx 'runtime' "$BATS_TEST_TMPDIR/dockwright-calls"
+}
+
+@test "tick: a dockwright without --job falls back to the headless= line" {
+  STUB_JOB_RC=2 STUB_HEADLESS=codex tick
+  assert_quiet_tick_saved
+  grep -qx 'runtime --job pr-review' "$BATS_TEST_TMPDIR/dockwright-calls"
+  grep -qx 'runtime' "$BATS_TEST_TMPDIR/dockwright-calls"
+}
+
+@test "tick: a failed --job call fails the tick before any model" {
+  STUB_JOB_RC=1 STUB_HEADLESS=codex tick
+  assert_no_model_started
+  [[ "$output" == *"[runtime.jobs] pr-review"* ]]
+  ! grep -qx 'runtime' "$BATS_TEST_TMPDIR/dockwright-calls"
+}
+
+@test "tick: an unknown --job answer fails the tick before any model" {
+  STUB_JOB=gemini STUB_HEADLESS=codex tick
+  assert_no_model_started
+}
+
+@test "tick: an unknown headless= line behind the fallback fails the tick before any model" {
+  STUB_JOB_RC=2 STUB_HEADLESS=gemini tick
+  assert_no_model_started
+}
+
 @test "tick: --runtime wins over the config" {
   STUB_HEADLESS=claude tick --runtime codex
   assert_quiet_tick_saved
