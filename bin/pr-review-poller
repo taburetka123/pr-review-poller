@@ -2273,8 +2273,8 @@ cmd_codex_review() {
     [[ "$arg" =~ $url_re ]]
     owner="${BASH_REMATCH[1]}"; repo="${BASH_REMATCH[2]}"; n="${BASH_REMATCH[3]}"
     echo "[$(date -Iseconds)] codex-review $owner/$repo#$n"
-    if ! info=$(gh pr view "$n" -R "$owner/$repo" --json state,headRefName,headRefOid 2>&1); then
-      echo "  not reviewed: gh pr view failed: $info"
+    if ! info=$(gh pr view "$n" -R "$owner/$repo" --json state,headRefName,headRefOid 2>"$PR_REVIEW_RESULT_DIR/gh.err"); then
+      echo "  not reviewed: gh pr view failed: $(cat "$PR_REVIEW_RESULT_DIR/gh.err")"
       failed=$((failed + 1))
       continue
     fi

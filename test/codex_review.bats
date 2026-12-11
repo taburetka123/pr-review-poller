@@ -144,3 +144,29 @@ WT
   run "$SCRIPT_UNDER_TEST" codex-review not-a-url
   [ "$status" -eq 2 ]
 }
+
+@test "codex-review: a gh that writes a hint to stderr still gives a readable PR" {
+  mv "$BATS_TEST_TMPDIR/bin/gh" "$BATS_TEST_TMPDIR/bin/gh-real"
+  cat > "$BATS_TEST_TMPDIR/bin/gh" <<'GH'
+#!/bin/bash
+[ "$1 $2" = "pr view" ] && echo "hint: a line gh prints beside its JSON" >&2
+exec "$(dirname "$0")/gh-real" "$@"
+GH
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  run "$SCRIPT_UNDER_TEST" codex-review "$URL265"
+  [ "$status" -eq 0 ]
+  [ -s "$FINDINGS_REPO/265.log" ]
+}
+
+@test "codex-review: a failed gh read names gh's error" {
+  mv "$BATS_TEST_TMPDIR/bin/gh" "$BATS_TEST_TMPDIR/bin/gh-real"
+  cat > "$BATS_TEST_TMPDIR/bin/gh" <<'GH'
+#!/bin/bash
+[ "$1 $2" = "pr view" ] && { echo "GH-BOOM" >&2; exit 1; }
+exec "$(dirname "$0")/gh-real" "$@"
+GH
+  chmod +x "$BATS_TEST_TMPDIR/bin/gh"
+  run "$SCRIPT_UNDER_TEST" codex-review "$URL265"
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"gh pr view failed"*"GH-BOOM"* ]]
+}
